@@ -1,0 +1,94 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+const float SECTION_SIZE = 16.0;
+const uint COUNT_STRIDE_UINTS = 64u;
+
+struct DrawCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+struct Region {
+    vec4 origin;
+    uvec4 meta;
+};
+
+layout(std430, binding = 0) readonly restrict buffer InCommands {
+    DrawCommand in_commands[];
+};
+
+layout(std430, binding = 1) readonly restrict buffer InBounds {
+    vec4 in_bounds[];
+};
+
+layout(std430, binding = 2) writeonly restrict buffer OutCommands {
+    DrawCommand out_commands[];
+};
+
+layout(std430, binding = 3) coherent restrict buffer OutCounts {
+    uint out_counts[];
+};
+
+layout(std430, binding = 4) readonly restrict buffer Regions {
+    Region regions[];
+};
+
+layout(push_constant) uniform CullData {
+    vec4 planes[6];
+    uvec4 range;
+    uvec4 params;
+} cull;
+
+bool visible(vec3 minPos, vec3 maxPos) {
+    for (int i = 0; i < 6; i++) {
+        vec4 plane = cull.planes[i];
+        vec3 corner = mix(minPos, maxPos, greaterThan(plane.xyz, vec3(0.0)));
+        if (dot(plane.xyz, corner) + plane.w < 0.0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= cull.range.y) {
+        return;
+    }
+
+    uint index = cull.range.x + gl_GlobalInvocationID.x;
+    uint lo = cull.range.z;
+    uint hi = lo + cull.range.w - 1u;
+
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (regions[mid].meta.x <= index) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+
+    Region region = regions[lo];
+    uint countIndex = region.meta.z * COUNT_STRIDE_UINTS;
+    uint src = region.meta.w + (index - region.meta.x);
+
+    if (cull.params.x == 0u) {
+        if (index == region.meta.x) {
+            out_counts[countIndex] = region.meta.y;
+        }
+
+        out_commands[index] = in_commands[src];
+        return;
+    }
+
+    vec3 minPos = in_bounds[src].xyz + region.origin.xyz;
+    if (visible(minPos, minPos + SECTION_SIZE)) {
+        out_commands[region.meta.x + atomicAdd(out_counts[countIndex], 1u)] = in_commands[src];
+    }
+}
